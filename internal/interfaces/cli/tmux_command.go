@@ -15,6 +15,8 @@ import (
 	toml "github.com/pelletier/go-toml/v2"
 )
 
+const defaultCacheTTL = 5 * time.Minute
+
 type tmuxConfig struct {
 	Segments   []tmuxSegmentSpec
 	Timeout    time.Duration
@@ -23,6 +25,7 @@ type tmuxConfig struct {
 	Labels     map[string]string
 	Colors     tmuxColors
 	Format     string
+	CacheTTL   time.Duration // 0 = disabled
 }
 
 type tmuxThresholds struct {
@@ -60,6 +63,7 @@ type tmuxFileSection struct {
 	Timeout    string            `toml:"timeout"`
 	Separator  string            `toml:"separator"`
 	Format     string            `toml:"format"`
+	CacheTTL   string            `toml:"cache_ttl"`
 	Labels     map[string]string `toml:"labels"`
 	Thresholds tmuxFileThreshold `toml:"thresholds"`
 	Colors     tmuxFileColors    `toml:"colors"`
@@ -85,8 +89,10 @@ func runTmux(ctx context.Context, args []string) int {
 
 	formatFlag := "auto"
 	printConfig := false
+	cacheFlag := ""
 	fs.StringVar(&formatFlag, "format", "auto", "output format: auto|tmux|plain")
 	fs.BoolVar(&printConfig, "print-config", false, "print resolved tmux config as toml")
+	fs.StringVar(&cacheFlag, "cache", "", "cache TTL (e.g. 5m); 0 to disable; overrides config")
 
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -100,6 +106,20 @@ func runTmux(ctx context.Context, args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to load tmux config: %v\n", err)
 		return 3
+	}
+
+	// --cache flag overrides config
+	if strings.TrimSpace(cacheFlag) != "" {
+		if cacheFlag == "0" {
+			cfg.CacheTTL = 0
+		} else {
+			d, err := time.ParseDuration(strings.TrimSpace(cacheFlag))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --cache value %q: %v\n", cacheFlag, err)
+				return 3
+			}
+			cfg.CacheTTL = d
+		}
 	}
 
 	renderFormat := resolveTmuxFormat(formatFlag, cfg.Format)
@@ -125,6 +145,7 @@ func runTmux(ctx context.Context, args []string) int {
 			Timeout    string            `toml:"timeout"`
 			Separator  string            `toml:"separator"`
 			Format     string            `toml:"format"`
+			CacheTTL   string            `toml:"cache_ttl"`
 			Labels     map[string]string `toml:"labels"`
 			Thresholds printThresholds   `toml:"thresholds"`
 			Colors     printColors       `toml:"colors"`
@@ -133,12 +154,17 @@ func runTmux(ctx context.Context, args []string) int {
 			Tmux printTmux `toml:"tmux"`
 		}
 
+		cacheTTLStr := cfg.CacheTTL.String()
+		if cfg.CacheTTL == 0 {
+			cacheTTLStr = "0"
+		}
 		payload := printPayload{
 			Tmux: printTmux{
 				Segments:  formatSegmentSpecs(cfg.Segments),
 				Timeout:   cfg.Timeout.String(),
 				Separator: cfg.Separator,
 				Format:    cfg.Format,
+				CacheTTL:  cacheTTLStr,
 				Labels:    cfg.Labels,
 				Thresholds: printThresholds{
 					Yellow: cfg.Thresholds.Yellow,
@@ -166,6 +192,23 @@ func runTmux(ctx context.Context, args []string) int {
 		return 0
 	}
 
+	if renderFormat == "auto" {
+		if strings.TrimSpace(os.Getenv("TMUX")) != "" {
+			renderFormat = "tmux"
+		} else {
+			renderFormat = "plain"
+		}
+	}
+
+	// Serve from cache if valid
+	if cfg.CacheTTL > 0 {
+		cacheFile := tmuxCachePath(cfg)
+		if cached, ok := readTmuxCache(cacheFile, cfg.CacheTTL); ok {
+			fmt.Fprint(os.Stdout, cached)
+			return 0
+		}
+	}
+
 	providerIDs := providerIDsFromSpecs(cfg.Segments)
 	providers, err := selectProviders(strings.Join(providerIDs, ","))
 	if err != nil {
@@ -185,21 +228,58 @@ func runTmux(ctx context.Context, args []string) int {
 	}
 
 	segments := buildTmuxSegments(report, cfg)
-	if renderFormat == "auto" {
-		if strings.TrimSpace(os.Getenv("TMUX")) != "" {
-			renderFormat = "tmux"
-		} else {
-			renderFormat = "plain"
-		}
-	}
 
+	var output string
 	if renderFormat == "plain" {
-		fmt.Fprint(os.Stdout, renderPlainTmuxSegments(segments, cfg))
-		return 0
+		output = renderPlainTmuxSegments(segments, cfg)
+	} else {
+		output = renderTmuxSegments(segments, cfg)
 	}
 
-	fmt.Fprint(os.Stdout, renderTmuxSegments(segments, cfg))
+	// Write to cache
+	if cfg.CacheTTL > 0 {
+		_ = writeTmuxCache(tmuxCachePath(cfg), output)
+	}
+
+	fmt.Fprint(os.Stdout, output)
 	return 0
+}
+
+// tmuxCachePath returns the OS temp-dir cache file path for the current segment config.
+func tmuxCachePath(cfg tmuxConfig) string {
+	// Build a short stable key from the segment specs so different configs
+	// don't collide.
+	key := strings.Join(formatSegmentSpecs(cfg.Segments), "_")
+	key = strings.NewReplacer(":", "-", "/", "-", " ", "").Replace(key)
+	if len(key) > 64 {
+		key = key[:64]
+	}
+	return filepath.Join(os.TempDir(), "coding-agents-meter-tmux-"+key+".cache")
+}
+
+// readTmuxCache returns cached content if the file exists and is younger than ttl.
+func readTmuxCache(path string, ttl time.Duration) (string, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", false
+	}
+	if time.Since(info.ModTime()) > ttl {
+		return "", false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	return string(data), true
+}
+
+// writeTmuxCache writes content to the cache file atomically via a temp file.
+func writeTmuxCache(path string, content string) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func defaultTmuxConfig() tmuxConfig {
@@ -227,7 +307,8 @@ func defaultTmuxConfig() tmuxConfig {
 			Dim:    "#{@thm_overlay_1}",
 			Sep:    "#{@thm_overlay_0}",
 		},
-		Format: "auto",
+		Format:   "auto",
+		CacheTTL: defaultCacheTTL,
 	}
 }
 
@@ -281,6 +362,18 @@ func loadTmuxConfig() (tmuxConfig, string, error) {
 	}
 	if strings.TrimSpace(section.Format) != "" {
 		cfg.Format = strings.TrimSpace(section.Format)
+	}
+	if strings.TrimSpace(section.CacheTTL) != "" {
+		raw := strings.TrimSpace(section.CacheTTL)
+		if raw == "0" {
+			cfg.CacheTTL = 0
+		} else {
+			d, err := time.ParseDuration(raw)
+			if err != nil {
+				return cfg, "", fmt.Errorf("invalid tmux.cache_ttl %q: %w", raw, err)
+			}
+			cfg.CacheTTL = d
+		}
 	}
 	if section.Thresholds.Yellow != nil {
 		cfg.Thresholds.Yellow = *section.Thresholds.Yellow
@@ -588,5 +681,5 @@ func formatCompactDuration(seconds *int64) string {
 }
 
 func printTmuxUsage() {
-	fmt.Fprintln(os.Stderr, "Usage: coding-agents-meter tmux [--format auto|tmux|plain] [--print-config]")
+	fmt.Fprintln(os.Stderr, "Usage: coding-agents-meter tmux [--format auto|tmux|plain] [--cache <ttl>] [--print-config]")
 }

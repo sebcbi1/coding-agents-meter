@@ -132,10 +132,19 @@ Optional config discovery order (first match wins):
 - timeout: `5s`
 - thresholds: yellow `50`, red `80`
 
-Supported flag:
+Supported flags:
 
 - `coding-agents-meter tmux --format auto|tmux|plain`
+- `coding-agents-meter tmux --cache <ttl>` — override cache TTL (e.g. `--cache 2m`, `--cache 0` to disable)
 - `coding-agents-meter tmux --print-config`
+
+### Caching
+
+`coding-agents-meter tmux` caches its output in the OS temp directory (`/tmp` on Linux/macOS) to avoid spawning provider CLIs on every tmux refresh.
+
+- Default TTL: **5 minutes**
+- Cache file: `$TMPDIR/coding-agents-meter-tmux-<segment-key>.cache`
+- Set `cache_ttl = "0"` in config or `--cache 0` to disable
 
 Example config:
 
@@ -144,6 +153,7 @@ Example config:
 segments = ["claude-code:rolling_5h", "claude-code:weekly", "codex:weekly", "copilot:monthly"]
 timeout = "5s"
 separator = " | "
+cache_ttl = "5m"
 
 [tmux.thresholds]
 yellow = 50
