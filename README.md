@@ -1,5 +1,7 @@
 # coding-agents-meter
 
+[![Tests](https://github.com/sebcbi1/coding-agents-meter/actions/workflows/tests.yml/badge.svg)](https://github.com/sebcbi1/coding-agents-meter/actions/workflows/tests.yml)
+
 `coding-agents-meter` gives developers a single command to monitor subscription usage across multiple AI coding assistants.
 It aggregates live data from Claude Code, Codex, Copilot, Gemini, and others into a unified view — no context switching, no manual checking.
 Output is available as a text table for interactive use, stable JSON for scripting and automation, and a compact tmux status segment for continuous visibility.
